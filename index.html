@@ -176,7 +176,8 @@ details{margin-top:12px;border-top:1px solid #ffffff1a;padding-top:10px}summary{
   <label class="tg">Лицо Андрея с фото<input type="checkbox" id="sPhoto"></label>
   <label class="tg">Высокое качество<input type="checkbox" id="sHQ"></label>
   <label class="tg">Чувствительность<input type="range" id="sSens" min=".3" max="2.5" step=".1"></label>
-  <details><summary>📶 Не подключается через мобильный интернет (TURN)</summary>
+  <details><summary>📶 TURN (обычно не нужен)</summary>
+    <p class="muted">Если прямое соединение не проходит, игра сама переключается на сервер-ретранслятор — работает в любой сети. TURN только ускоряет связь в этом случае.</p>
     <p class="muted">Некоторые операторы блокируют прямое соединение. Тогда нужен TURN-релей: получи временные данные (например, на rstream.io/tools/turn-server → Generate), вставь JSON целиком и сохрани. Лучше на всех телефонах.</p>
     <textarea id="sTurn" placeholder='{"username":"…","credential":"…","urls":["turn:…"],"ttl":3600}'></textarea>
     <div class="rowf"><button class="btn" id="sTurnSave">Сохранить</button><button class="btn alt" id="sTurnClear">Очистить</button></div>
@@ -193,7 +194,8 @@ details{margin-top:12px;border-top:1px solid #ffffff1a;padding-top:10px}summary{
   <b>🚗 Машины:</b> подойди к любой машине и нажми «E» (🚗) — угонишь. Сбивай кого хочешь, но берегись сам.<br>
   <b>🔫 Оружие:</b> пистолет, Корсар (мощный взрыв), ракетница — покупай в панели снизу или у Андрея «из-под прилавка».<br>
   <b>★ Розыск:</b> за беспредел приезжает охрана ЧОП. Затаись — звёзды погаснут.<br>
-  <b>Монеты</b> и покупки сохраняются.<br><br>
+  <b>Монеты</b> и покупки сохраняются.<br>
+  <b>👥 С друзьями:</b> один жмёт «Создать комнату» и не сворачивает игру, остальные вводят код и жмут «Войти». Если сеть не пускает напрямую, через несколько секунд игра сама подключится через сервер.<br><br>
   <b>Телефон:</b> левая часть экрана — джойстик, правая — обзор (тап = бросок), 🎯 бросок/выстрел (держи — очередь), 👊 удар, 🏃 бег, зелёная кнопка — действие. В машине: ⬆ газ, ⬇ тормоз/назад, джойстик — руль, 📯 сигнал.<br>
   <b>Компьютер:</b> WASD, Shift — бег, мышь, ЛКМ — бросок/стрельба, ПКМ/F — удар (в машине — сигнал), E — действие, R — перезарядка, G — вернуть посылку, колесо/1-0 — предмет, Пробел — бросок/ручник, Enter — чат, Esc — пауза.
 </div><button class="btn" id="hClose">Понятно</button></div></div>
@@ -1142,52 +1144,133 @@ function renderAvatars(dt){const k=1-Math.exp(-dt*12);
       x.fillStyle='rgba(255,255,255,.25)';x.fillRect(26,40,210,10);x.fillStyle=p.hp<30?'#ff3b2f':'#4cd964';x.fillRect(26,40,210*p.hp/100,10);tex.needsUpdate=true}}}
 
 /* =====================================================================
-   14. Сеть: PeerJS, звезда вокруг хоста (до 6 игроков)
-   Хост симулирует мир (Андрей, NPC, поток машин, попадания) и рассылает
-   снимки 15 раз в секунду; гости шлют позицию, свою машину и действия.
+   14. Сеть: звезда вокруг хоста (до 6 игроков), два транспорта сразу
+   • напрямую (PeerJS / WebRTC) — минимальная задержка, но мобильные
+     операторы и часть роутеров его режут;
+   • через ретранслятор (публичные MQTT-брокеры по WebSocket) — проходит
+     в любой сети, где открываются сайты.
+   Хост слушает оба, гость пробует прямое и через несколько секунд
+   параллельно ретранслятор: какой транспорт хост принял первым — тот и
+   используется. Хост симулирует мир и рассылает снимки.
    ===================================================================== */
 const NET=(()=>{
-  let peer=null,conns=new Map(),hostConn=null,code='',snapT=0,inT=0,joinTimer=0;
-  const PFX='andrey-pvz-';
+  let peer=null,conns=new Map(),hostConn=null,code='',snapT=0,inT=0,gen=0,brokers=[],timers=[],myId='',lastRx=0,via='';
+  const PFX='andrey-pvz-',TOPIC='apvz7f3k/';
+  const BROKERS=['wss://broker.hivemq.com:8884/mqtt','wss://test.mosquitto.org:8081','wss://broker.emqx.io:8084/mqtt'];
   const st=s=>{$('mStatus').textContent=s};
+  const rid=()=>Math.random().toString(36).slice(2,10)+Math.random().toString(36).slice(2,5);
+  const later=(f,ms)=>{const t=setTimeout(f,ms);timers.push(t);return t};
+  const now=()=>performance.now();
   function iceList(){const t=load('andrey_turn',null);let custom=[];if(t&&(!t.exp||Date.now()<t.exp))custom=t.ice||[];
     const ice=[{urls:'stun:stun.l.google.com:19302'},{urls:'stun:stun1.l.google.com:19302'},{urls:'stun:stun.cloudflare.com:3478'}].concat(custom);
     const relay=custom.some(s=>[].concat(s.urls).some(u=>/^turns?:/i.test(u)));
-    return{debug:1,pingInterval:5000,config:{iceServers:ice,iceTransportPolicy:relay?'relay':'all',iceCandidatePoolSize:4}}}
-  function errText(e){const m={'peer-unavailable':'Комната не найдена. Проверь код — и что у создателя игра открыта.','network':'Нет связи с сервером комнат. Проверь интернет.','server-error':'Сервер комнат не отвечает. Попробуй позже.','socket-error':'Не удалось подключиться к серверу комнат.','socket-closed':'Сервер комнат закрыл соединение.','webrtc':'Прямое соединение не прошло. Попробуй Wi-Fi или настрой TURN в настройках.','unavailable-id':'Код занят — попробуй ещё раз.','browser-incompatible':'Браузер не поддерживает WebRTC.'};return m[e&&e.type]||('Ошибка сети: '+(e&&e.type||e))}
-  function loadPeer(done){if(window.Peer){done();return}st('Загружаем сетевой модуль…');const urls=['https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js','https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js'];let i=0;
-    const tryL=()=>{const s=document.createElement('script');s.src=urls[i];s.onload=done;s.onerror=()=>{if(++i<urls.length)tryL();else st('Не удалось загрузить сетевой модуль. Проверь интернет.')};document.head.appendChild(s)};tryL()}
+    return{debug:0,pingInterval:5000,config:{iceServers:ice,iceTransportPolicy:relay?'relay':'all',iceCandidatePoolSize:4}}}
+  // ---- загрузка библиотек (обе параллельно, хватит любой) ----
+  function loadScript(urls,ok,done){if(ok()){done(true);return}let i=0;
+    const tryL=()=>{const s=document.createElement('script');s.src=urls[i];s.onload=()=>done(ok());s.onerror=()=>{s.remove();if(++i<urls.length)tryL();else done(false)};document.head.appendChild(s)};tryL()}
+  function loadLibs(done){let n=2;const fin=()=>{if(--n===0)done(!!window.Peer,!!window.mqtt)};
+    if(!(window.Peer&&window.mqtt))st('Загружаем сетевой модуль…');
+    loadScript(['https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js','https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js'],()=>!!window.Peer,fin);
+    loadScript(['https://unpkg.com/mqtt@5.17.0/dist/mqtt.min.js','https://cdn.jsdelivr.net/npm/mqtt@5.17.0/dist/mqtt.min.js'],()=>!!window.mqtt,fin)}
+  // ---- ретранслятор: одно подключение к брокеру ----
+  function mqOpen(url,subs,onMsg,will){const pre=TOPIC+code+'/',b={url,ok:false};
+    let cl;try{cl=b.cl=mqtt.connect(url,{clientId:'apvz_'+rid(),clean:true,connectTimeout:8000,reconnectPeriod:2500,keepalive:20,queueQoSZero:false,
+      will:will?{topic:pre+will[0],payload:JSON.stringify(will[1]),qos:0,retain:false}:undefined})}catch(e){return null}
+    b.pub=(t,o)=>{if(b.ok)try{cl.publish(pre+t,typeof o==='string'?o:JSON.stringify(o),{qos:0})}catch(e){}};
+    cl.on('connect',()=>{b.ok=true;cl.subscribe(subs.map(s=>pre+s),{qos:0},()=>{b.onUp&&b.onUp(b)})});
+    cl.on('close',()=>{b.ok=false});cl.on('offline',()=>{b.ok=false});cl.on('error',()=>{});
+    cl.on('message',(t,m)=>{let d;try{d=JSON.parse(m.toString())}catch(e){return}if(d&&typeof d==='object')onMsg(b,t.slice(pre.length),d)});
+    b.end=(graceful)=>{b.ok=false;try{cl.end(!graceful)}catch(e){}};
+    brokers.push(b);return b}
+  function endBrokers(except){for(const b of brokers)if(b!==except)b.end();brokers=except?[except]:[]}
+  // ---- соединения хоста с гостями: одинаковый интерфейс для обоих транспортов ----
   function raw(c,o){if(c&&c.open){try{c.send(o)}catch(e){}}}
+  function p2pConn(c){return{id:c.peer,kind:'p2p',last:now(),send:o=>raw(c,o),close:()=>{try{c.close()}catch(e){}}}}
+  function mqConn(b,id){return{id,kind:'mq',b,last:now(),send:o=>b.pub('c/'+id,o),close:()=>b.pub('c/'+id,{t:'kick'})}}
   const f2=n=>+(+n).toFixed(2);
+  const relayed=()=>{for(const c of conns.values())if(c.kind==='mq')return true;return false};
   const api={
     get code(){return code},
-    send(o){raw(hostConn,o)},
-    sendTo(pid,o){raw(conns.get(pid),o)},
-    bcast(o,except){for(const[id,c]of conns)if(id!==except)raw(c,o)},
-    host(name,color){api.close();st('Создаём комнату…');loadPeer(()=>{
-      const tryCreate=(n)=>{code=String(Math.floor(10000+Math.random()*90000));const p=peer=new Peer(PFX+code,iceList());
-        p.on('open',id=>{if(peer!==p)return;G.me=id;startGame('host',name,color);st('');chatLine('🟢 Комната '+code+' создана. Друзья вводят этот код в меню.','#8fbdff')});
-        p.on('connection',c=>{if(peer!==p)return;c.on('open',()=>{if(conns.size>=MAX_PLAYERS-1){raw(c,{t:'full'});setTimeout(()=>c.close(),300);return}conns.set(c.peer,c)});
-          c.on('data',d=>{try{hostData(c,d)}catch(e){console.error('hostData',e)}});c.on('close',()=>dropPeer(c.peer));c.on('error',()=>dropPeer(c.peer))});
-        p.on('error',e=>{if(e.type==='unavailable-id'&&n<3){p.destroy();tryCreate(n+1);return}if(G.mode==='host')chatLine('⚠ '+errText(e),'#ffb3b3');else st(errText(e))});
-        p.on('disconnected',()=>{try{if(peer===p&&!p.destroyed)p.reconnect()}catch(e){}})};
-      tryCreate(0)})},
-    join(c0,name,color){const c=String(c0).replace(/\D/g,'').slice(0,5);if(c.length!==5){st('Введи пятизначный код комнаты.');return}api.close();code=c;st('Подключаемся к комнате '+c+'…');
-      loadPeer(()=>{const p=peer=new Peer(iceList());
-        p.on('open',()=>{if(peer!==p)return;const hc=hostConn=p.connect(PFX+c,{reliable:true,serialization:'json'});
-          joinTimer=setTimeout(()=>{if(hostConn===hc&&G.mode!=='client'){st('Не удалось соединиться за 35 секунд. Попробуй ещё раз, Wi-Fi или TURN в настройках.');api.close()}},35000);
-          hc.on('open',()=>{st('Соединено, входим…');raw(hc,{t:'hi',name,color})});
-          hc.on('data',d=>{try{clientData(d)}catch(e){console.error('clientData',e)}});
-          hc.on('close',()=>{if(hostConn!==hc)return;const was=G.mode==='client';api.close();if(was){toMenu();st('Хост закрыл комнату или связь потеряна.')}});
-          hc.on('error',e=>st(errText(e)))});
-        p.on('error',e=>{st(errText(e));if(G.mode==='client'){toMenu();st(errText(e))}else api.close()});
-        p.on('disconnected',()=>{try{if(peer===p&&!p.destroyed)p.reconnect()}catch(e){}})})},
-    close(){clearTimeout(joinTimer);for(const c of conns.values())try{c.close()}catch(e){}conns.clear();if(hostConn)try{hostConn.close()}catch(e){}hostConn=null;if(peer)try{peer.destroy()}catch(e){}peer=null},
+    get via(){return via},
+    send(o){if(hostConn)hostConn.send(o)},
+    sendTo(pid,o){const c=conns.get(pid);if(c)c.send(o)},
+    bcast(o,except){const bs=new Set();for(const[id,c]of conns){if(id===except)continue;if(c.kind==='mq')bs.add(c.b);else c.send(o)}
+      if(bs.size){const s=JSON.stringify(except?Object.assign({_x:except},o):o);for(const b of bs)b.pub('all',s)}},
+    // ---------------- ХОСТ ----------------
+    host(name,color){api.close();const my=gen;st('Создаём комнату…');
+      loadLibs((hasPeer,hasMq)=>{if(my!==gen)return;
+        if(!hasPeer&&!hasMq){st('Не удалось загрузить сетевой модуль. Проверь интернет и обнови страницу.');return}
+        code=String(Math.floor(10000+Math.random()*90000));G.me=PFX+code;via='host';let started=false,p2pOk=false,mqOk=0;
+        const start=()=>{if(started||my!==gen)return;started=true;startGame('host',name,color);st('');
+          chatLine('🟢 Комната '+code+' создана. Друг вводит этот код в меню «Войти».','#8fbdff');
+          chatLine('📱 Не сворачивай игру, пока друг не зайдёт — свёрнутая вкладка на телефоне засыпает.','#ffd27a')};
+        later(()=>{if(!started&&my===gen){st('Не удалось создать комнату: нет связи с серверами. Проверь интернет.');api.close()}},20000);
+        // напрямую
+        if(hasPeer){const p=peer=new Peer(PFX+code,iceList());
+          p.on('open',()=>{if(peer!==p)return;p2pOk=true;start()});
+          p.on('connection',c=>{if(peer!==p)return;const w=p2pConn(c);
+            c.on('data',d=>{const cur=conns.get(w.id);if(cur&&cur!==w)return;w.last=now();
+              if(!cur){if(!d||d.t!=='hi')return;if(conns.size>=MAX_PLAYERS-1){w.send({t:'full'});setTimeout(w.close,400);return}conns.set(w.id,w)}
+              try{hostData(w,d)}catch(e){console.error('hostData',e)}});
+            const gone=()=>{if(conns.get(w.id)===w)dropPeer(w.id)};c.on('close',gone);c.on('error',gone)});
+          p.on('error',e=>{if(peer!==p)return;if(e.type==='unavailable-id'&&!started){api.host(name,color);return}if(!started)console.warn('p2p',e.type)});
+          p.on('disconnected',()=>{try{if(peer===p&&!p.destroyed)p.reconnect()}catch(e){}})}
+        // через ретранслятор: слушаем все брокеры, гость сам выберет доступный
+        if(hasMq)for(const url of BROKERS){const b=mqOpen(url,['h/+'],hostMq,['all',{t:'hostgone'}]);if(b)b.onUp=()=>{mqOk++;start()}}})},
+    // ---------------- ГОСТЬ ----------------
+    join(c0,name,color){const c=String(c0).replace(/\D/g,'').slice(0,5);if(c.length!==5){st('Введи пятизначный код комнаты.');return}
+      api.close();const my=gen;code=c;myId='g'+rid();st('Ищем комнату '+c+'…');
+      loadLibs((hasPeer,hasMq)=>{if(my!==gen)return;
+        if(!hasPeer&&!hasMq){st('Не удалось загрузить сетевой модуль. Проверь интернет и обнови страницу.');return}
+        let done=false,relayOn=false;const hi={t:'hi',name,color};
+        const pick=(w,kind,b)=>{if(done||my!==gen)return false;done=true;hostConn=w;via=kind;lastRx=now();
+          for(const t of timers)clearTimeout(t);timers=[];
+          if(kind==='mq'){if(peer)try{peer.destroy()}catch(e){}peer=null;endBrokers(b)}else endBrokers(null);return true};
+        const onData=(w,kind,b,d)=>{if(my!==gen)return;if(!done){if(d.t==='full'){st('Комната заполнена ('+MAX_PLAYERS+' игроков).');api.close();return}
+            if(d.t!=='welcome'||!pick(w,kind,b))return}
+          if(hostConn!==w)return;lastRx=now();try{clientData(d)}catch(e){console.error('clientData',e)}};
+        const lost=(msg)=>{if(my!==gen)return;const was=G.mode==='client';api.close();if(was){toMenu();st(msg)}};
+        // 1) напрямую
+        if(hasPeer){const p=peer=new Peer(myId,iceList());
+          p.on('open',()=>{if(peer!==p||done)return;st('Связываемся с комнатой '+c+' напрямую…');
+            const dc=p.connect(PFX+c,{reliable:true,serialization:'json'}),w={kind:'p2p',send:o=>raw(dc,o),close:()=>{try{dc.close()}catch(e){}}};
+            dc.on('open',()=>{if(!done&&!relayOn)raw(dc,hi)});
+            dc.on('data',d=>{if(d&&typeof d==='object')onData(w,'p2p',null,d)});
+            dc.on('close',()=>{if(hostConn===w)lost('Хост закрыл комнату или связь потеряна.')})});
+          p.on('error',()=>{if(peer===p&&!done)goRelay()});
+          p.on('disconnected',()=>{try{if(peer===p&&!p.destroyed)p.reconnect()}catch(e){}})}
+        // 2) ретранслятор: подключаемся сразу (чтобы был готов), «привет» шлём, если напрямую не вышло
+        const bs=[];
+        if(hasMq)for(const url of BROKERS){const b=mqOpen(url,['all','c/'+myId],(b,t,d)=>{if(d._x===myId)return;onData(b.w,'mq',b,d)},['h/'+myId,{t:'bye'}]);
+          if(!b)continue;b.w={kind:'mq',send:o=>b.pub('h/'+myId,o),close:()=>{b.pub('h/'+myId,{t:'bye'});b.end(true)}};bs.push(b);
+          b.onUp=()=>{if(relayOn&&!done)b.pub('h/'+myId,hi)}}
+        function goRelay(){if(relayOn||done||my!==gen||!bs.length)return;relayOn=true;st('Прямое соединение не прошло — подключаемся через сервер…');
+          const say=()=>{if(done||my!==gen)return;for(const b of bs)b.pub('h/'+myId,hi);later(say,2000)};say()}
+        later(goRelay,hasPeer?6000:0);
+        later(()=>{if(!done&&my===gen)st('Ждём ответа комнаты '+c+'… Проверь код. Если он верный — попроси друга открыть игру на экране (не сворачивать).')},16000);
+        later(()=>{if(!done&&my===gen){api.close();st('Комната '+c+' не отвечает. Проверь код; у создателя игра должна быть открыта на экране. Попробуй ещё раз.')}},40000);
+        api._lost=lost})},
+    close(){gen++;for(const t of timers)clearTimeout(t);timers=[];
+      for(const b of brokers)if(G.mode==='host')b.pub('all',{t:'hostgone'});
+      for(const c of conns.values())try{c.close()}catch(e){}conns.clear();
+      if(hostConn)try{hostConn.close()}catch(e){}hostConn=null;
+      const bb=brokers;brokers=[];setTimeout(()=>{for(const b of bb)b.end(true)},150);
+      if(peer)try{peer.destroy()}catch(e){}peer=null;via=''},
     tick(dt){
-      if(G.mode==='host'){snapT+=dt;if(G.fxq.length){api.bcast({t:'fx',l:G.fxq});G.fxq=[]}if(snapT>=1/15&&conns.size){snapT=0;api.bcast(snapshot())}}
-      else if(G.mode==='client'){inT+=dt;if(inT>=1/15){inT=0;const m={t:'in',x:f2(LP.x),z:f2(LP.z),yaw:f2(LP.yaw),pitch:f2(LP.pitch),mv:LP.mv?1:0,hp:Math.round(LP.hp),ko:LP.ko>0?1:0,sel:LP.carry?'parcel':curItem().k};
+      if(G.mode==='host'){snapT+=dt;if(G.fxq.length){api.bcast({t:'fx',l:G.fxq});G.fxq=[]}
+        if(snapT>=(relayed()?1/10:1/15)&&conns.size){snapT=0;api.bcast(snapshot())}
+        const t=now();for(const[id,c]of conns)if(t-c.last>20000){c.close();dropPeer(id)}}
+      else if(G.mode==='client'){inT+=dt;
+        if(!document.hidden&&now()-lastRx>12000){api._lost&&api._lost('Связь с хостом потеряна. Зайди в комнату заново.');return}
+        if(inT>=(via==='mq'?1/10:1/15)){inT=0;const m={t:'in',x:f2(LP.x),z:f2(LP.z),yaw:f2(LP.yaw),pitch:f2(LP.pitch),mv:LP.mv?1:0,hp:Math.round(LP.hp),ko:LP.ko>0?1:0,sel:LP.carry?'parcel':curItem().k};
         if(LP.car!=null){const c=CARS[LP.car];m.car=[c.id,f2(c.x),f2(c.z),+c.yaw.toFixed(3),f2(c.v),f2(c.steer)]}api.send(m)}}}
   };
+  // сообщения гостей через ретранслятор
+  function hostMq(b,topic,d){if(G.mode!=='host'||topic.slice(0,2)!=='h/')return;const id=topic.slice(2);if(!/^g[a-z0-9]{6,16}$/.test(id))return;
+    let c=conns.get(id);
+    if(d.t==='bye'){if(c&&c.b===b)dropPeer(id);return}
+    if(!c){if(d.t!=='hi')return;if(conns.size>=MAX_PLAYERS-1){b.pub('c/'+id,{t:'full'});return}c=mqConn(b,id);conns.set(id,c)}
+    if(c.b!==b)return;c.last=now();try{hostData(c,d)}catch(e){console.error('hostData',e)}}
   function dropPeer(id){conns.delete(id);const p=G.players.get(id);if(p){if(p.car!=null)carExit(id,p.car);dropAvatar(p);G.players.delete(id);fx({f:'chat',s:'👋 '+p.name+' вышел',c:'#aab4cc'})}
     if(AND.aggro===id)AND.aggro=null;for(const o of G.npc)if(o.tgt===id)o.tgt=null}
   function snapshot(){const a=AND;return{t:'s',tm:+G.time.toFixed(2),r:[G.round.ph,+G.round.t.toFixed(1)],srv:G.srv?G.srv.id:0,
@@ -1195,11 +1278,12 @@ const NET=(()=>{
     n:G.npc.map(o=>[o.id,NT.indexOf(o.type),o.seed,f2(o.x),f2(o.z),f2(o.ry),o.state,f2(o.t),o.has?1:0,f2(o.atk),o.mv?1:0,o.order,Math.round(o.pat),f2(o.fy),o.run?1:0]),
     c:CARS.map(c=>[f2(c.x),f2(c.z),+c.yaw.toFixed(3),f2(c.v),f2(c.steer),c.driver||0,c.npc?1:0]),
     p:[...G.players.values()].map(p=>[p.id,p.name,p.color,f2(p.x),f2(p.z),f2(p.yaw),Math.round(p.hp),p.ko?1:0,p.score,p.mv?1:0,p.sel,p.combo,Math.round(p.rage),p.rageT>0?1:0,Math.round(p.heat),p.car==null?-1:p.car])}}
-  function hostData(c,d){if(!d||typeof d!=='object')return;const id=c.peer;let p=G.players.get(id);
-    if(d.t==='hi'){if(p)return;const used=new Set([...G.players.values()].map(q=>q.color));let col=d.color|0;if(used.has(col))col=COLORS.find(x=>!used.has(x))||col;
-      p=newPlayer(id,d.name,col);const s=SPAWNS[G.players.size%SPAWNS.length];p.x=s[0];p.z=s[1];G.players.set(id,p);
-      raw(c,{t:'welcome',id,code,color:col,spawn:s,round:[G.round.ph,G.round.t]});raw(c,snapshot());
-      fx({f:'chat',s:'👋 '+p.name+' зашёл в ПВЗ',c:'#8dff9a'});return}
+  function hostData(c,d){if(!d||typeof d!=='object')return;const id=c.id;let p=G.players.get(id);
+    if(d.t==='hi'){if(p){c.send({t:'welcome',id,code,color:p.color,spawn:[p.x,p.z],round:[G.round.ph,G.round.t]});c.send(snapshot());return}
+      const used=new Set([...G.players.values()].map(q=>q.color));let col=d.color|0;if(used.has(col))col=COLORS.find(x=>!used.has(x))||col;
+      p=newPlayer(id,String(d.name||'Игрок').slice(0,16),col);const s=SPAWNS[G.players.size%SPAWNS.length];p.x=s[0];p.z=s[1];G.players.set(id,p);
+      c.send({t:'welcome',id,code,color:col,spawn:s,round:[G.round.ph,G.round.t],via:c.kind});c.send(snapshot());
+      fx({f:'chat',s:'👋 '+p.name+' зашёл в ПВЗ'+(c.kind==='mq'?' (через сервер)':''),c:'#8dff9a'});return}
     if(!p)return;
     switch(d.t){
       case'in':if(Number.isFinite(d.x)&&Number.isFinite(d.z)){p.x=clamp(d.x,WB.x0,WB.x1);p.z=clamp(d.z,WB.z0,WB.z1);p.yaw=+d.yaw||0;p.pitch=+d.pitch||0;p.mv=!!d.mv;p.hp=clamp(+d.hp||0,0,100);if(!d.ko)p.ko=false;if(IT[d.sel])p.sel=d.sel;
@@ -1210,15 +1294,15 @@ const NET=(()=>{
       case'down':if(!p.ko)playerDown(id,String(d.by||''));if(p.car!=null)carExit(id,p.car);break;
       case'ang':angerA(id,3);break;
       case'bonus':award(id,clamp(+d.pts||0,0,80),null);break;
-      case'give':{const r=giveOrder(id,+d.id,String(d.cell||''));raw(c,{t:'gv',ok:r===2?1:0});break}
-      case'enter':raw(c,carEnter(id,+d.id)?{t:'enterOK',id:+d.id}:{t:'enterNo'});break;
+      case'give':{const r=giveOrder(id,+d.id,String(d.cell||''));c.send({t:'gv',ok:r===2?1:0});break}
+      case'enter':c.send(carEnter(id,+d.id)?{t:'enterOK',id:+d.id}:{t:'enterNo'});break;
       case'exit':{const car=CARS[+d.id];if(car&&car.driver===id&&Array.isArray(d.c)){car.x=+d.c[0];car.z=+d.c[1];car.yaw=+d.c[2];car.v=+d.c[3]}carExit(id,+d.id);break}
       case'honk':api.bcast({t:'fx',l:[{f:'s',s:'honk',p:[p.x,1,p.z]}]},id);break;
       case'chat':{const m=String(d.m||'').slice(0,160).trim();if(m)fx({f:'chat',s:p.name+': '+m,c:hex(p.color)});break}}}
   function clientData(d){if(!d||typeof d!=='object')return;
     switch(d.t){
-      case'welcome':clearTimeout(joinTimer);G.me=d.id;code=d.code;startGame('client',$('mName').value,d.color);LP.x=d.spawn[0];LP.z=d.spawn[1];G.round.ph=d.round[0];G.round.t=d.round[1];st('');break;
-      case'full':st('Комната заполнена ('+MAX_PLAYERS+' игроков).');api.close();break;
+      case'welcome':if(G.mode==='client')break;G.me=d.id;code=d.code;startGame('client',$('mName').value,d.color);LP.x=d.spawn[0];LP.z=d.spawn[1];G.round.ph=d.round[0];G.round.t=d.round[1];st('');
+        chatLine(via==='mq'?'🛰 Связь через сервер-ретранслятор (прямое соединение заблокировано сетью).':'🔗 Прямое соединение с хостом.','#8fbdff');break;
       case's':if(G.mode==='client')applySnap(d);break;
       case'fx':if(Array.isArray(d.l))d.l.forEach(applyFx);break;
       case'th':if(d.o!==G.me&&IT[d.k]){spawnShot(d.id,d.o,d.k,d.p,d.v);const p=G.players.get(d.o);if(p)p.thr=.35}break;
@@ -1229,6 +1313,8 @@ const NET=(()=>{
       case'gv':if(d.ok)LP.carry=null;break;
       case'enterOK':if(LP.car==null&&LP.ko<=0)startDriving(d.id);break;
       case'enterNo':bigMsg('Машина занята','#ffb3b3',1);break;
+      case'hostgone':api._lost&&api._lost('Хост закрыл комнату.');break;
+      case'kick':api._lost&&api._lost('Связь с хостом прервалась. Зайди в комнату заново.');break;
       case'round':if(d.ph==='end'){G.round.ph='end';G.round.t=RESULT_LEN;showResults(d.res)}else{G.round.ph='play';G.round.t=ROUND_LEN;onRoundStart()}break}}
   function applySnap(d){const k=G.time-d.tm;if(Math.abs(k)>.5)G.time=d.tm;else G.time-=k*.1;
     G.round.ph=d.r[0];G.round.t=d.r[1];
@@ -1253,7 +1339,9 @@ const NET=(()=>{
     for(const f of['sf','fall','fy','wk','x','z'])AND[f]=lerp(AND[f],n[f],f==='fall'?Math.min(1,dt*10):k);
     AND.yaw+=angD(n.yaw-AND.yaw)*k;AND.ph+=dt*8*AND.wk;if(AND.S==='fly'){AND.s0+=9*dt;AND.s1+=5*dt}
     for(const f of['faceT','pizzaT','eggT','beesT','blackT','canT','buzz','atk'])AND[f]-=dt};
-  addEventListener('beforeunload',()=>api.close());
+  // вернулись во вкладку — даём связи пару секунд ожить, прежде чем считать её потерянной
+  document.addEventListener('visibilitychange',()=>{if(!document.hidden)lastRx=Math.max(lastRx,now()-4000)});
+  addEventListener('pagehide',()=>api.close());
   return api})();
 
 /* =====================================================================
